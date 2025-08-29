@@ -1,0 +1,169 @@
+import requests
+import time
+import json
+
+TOKEN = '001.3277213606.1546113568:1011921225'
+BASE_URL = 'https://myteam.mail.ru/bot/v1'
+
+
+# ---------- ФУНКЦИИ ----------
+
+def send_message(chat_id, text, buttons=None):
+    url = f'{BASE_URL}/messages/sendText'
+    params = {'token': TOKEN}
+
+    data = {'chatId': chat_id, 'text': text}
+
+    if buttons:
+        # Кнопки в ряд по 2
+        keyboard = []
+        row = []
+        for i, btn in enumerate(buttons, 1):
+            row.append({"text": btn, "callbackData": btn})
+            if i % 2 == 0 or i == len(buttons):
+                keyboard.append(row)
+                row = []
+        data['inlineKeyboardMarkup'] = json.dumps(keyboard)
+
+    r = requests.post(url, params=params, data=data, timeout=30)
+    print("send_message:", r.status_code, r.text)
+
+
+def get_updates(last_event_id):
+    url = f'{BASE_URL}/events/get'
+    params = {'token': TOKEN, 'lastEventId': last_event_id, 'pollTime': 25}
+    r = requests.get(url, params=params, timeout=30)
+    try:
+        return r.json()
+    except:
+        return {}
+
+
+# ---------- СОСТОЯНИЯ ----------
+
+user_states = {}  # {chat_id: {"step": ..., "data": {...}}}
+
+
+def reset_state(chat_id):
+    if chat_id in user_states:
+        del user_states[chat_id]
+
+
+# ---------- ОСНОВНОЙ ЦИКЛ ----------
+
+def main():
+    print("✅ Бот запущен")
+    last_event_id = 0
+
+    menu_buttons = [
+        "📂 Каталог залов",
+        "💬 Консультация",
+        "📝 Явка на семинар",
+        "📊 Финансовый отчет"
+    ]
+
+    cities = ["Астана", "Алматы", "Шымкент", "Тараз"]
+    lectors = ["Секуова Ш. Б.", "Калиева Г. С."]
+
+    while True:
+        updates = get_updates(last_event_id)
+        events = updates.get("events", [])
+
+        for event in events:
+            last_event_id = event["eventId"]
+            etype = event.get("type")
+            payload = event.get("payload", {})
+
+            # Сообщение от пользователя
+            if etype == "newMessage":
+                chat_id = payload.get("chat", {}).get("chatId")
+                text = payload.get("text", "")
+
+                state = user_states.get(chat_id)
+
+                if state and state["step"] == "wait_date":
+                    state["data"]["date"] = text
+                    state["step"] = "wait_sum_start"
+                    send_message(chat_id, "Введите сумму на начало дня:")
+                elif state and state["step"] == "wait_sum_start":
+                    state["data"]["sum_start"] = int(text)
+                    state["step"] = "wait_income"
+                    send_message(chat_id, "Введите сумму пополнения:")
+                elif state and state["step"] == "wait_income":
+                    state["data"]["income"] = int(text)
+                    state["step"] = "wait_expenses"
+                    state["data"]["expenses"] = []
+                    send_message(chat_id, "Введите затраты в формате: описание - сумма\n\nКогда закончите, напишите 'готово'")
+                elif state and state["step"] == "wait_expenses":
+                    if text.lower() == "готово":
+                        # Формируем отчет
+                        data = state["data"]
+                        total_expenses = sum(x[1] for x in data["expenses"])
+                        balance = data["sum_start"] + data["income"] - total_expenses
+
+                        report = f"""📊 Финансовый отчет
+
+г. {data['city']}
+{data['lector']}
+{data['date']}
+
+Сумма на начало дня: {data['sum_start']} тг
+Пополнение: {data['income']} тг
+
+Затраты:
+"""
+                        for item, cost in data["expenses"]:
+                            report += f"{item}: {cost} тг\n"
+
+                        report += f"""
+Итого расходы: {total_expenses} тг
+Сумма остатка: {balance} тг
+"""
+                        send_message(chat_id, report, buttons=menu_buttons)
+                        reset_state(chat_id)
+                    else:
+                        try:
+                            item, cost = text.rsplit("-", 1)
+                            item, cost = item.strip(), int(cost.strip())
+                            state["data"]["expenses"].append((item, cost))
+                            send_message(chat_id, f"✅ Добавлено: {item} - {cost} тг\nВведите следующую трату или 'готово'")
+                        except:
+                            send_message(chat_id, "⚠️ Формат неправильный, введите так: описание - сумма")
+
+                else:
+                    # Начальное меню
+                    send_message(
+                        chat_id,
+                        "Здравствуйте! 👋 Вы используете бота Astana Orleu.\n\nВыберите пункт меню:",
+                        buttons=menu_buttons
+                    )
+
+            # Нажатие кнопки
+            elif etype == "callbackQuery":
+                chat_id = payload.get("message", {}).get("chat", {}).get("chatId")
+                data = payload.get("callbackData", "")
+
+                if data == "📂 Каталог залов":
+                    send_message(chat_id, "📂 Каталог залов: https://astanaorleu.com/catalog", buttons=menu_buttons)
+                elif data == "💬 Консультация":
+                    send_message(chat_id, "💬 Консультация: https://astanaorleu.com/consultation", buttons=menu_buttons)
+                elif data == "📝 Явка на семинар":
+                    send_message(chat_id, "📝 Явка: https://astanaorleu.com/yavka", buttons=menu_buttons)
+                elif data == "📊 Финансовый отчет":
+                    user_states[chat_id] = {"step": "choose_city", "data": {}}
+                    send_message(chat_id, "Выберите город:", buttons=cities)
+                elif data in cities:
+                    user_states[chat_id] = {"step": "choose_lector", "data": {"city": data}}
+                    send_message(chat_id, "Выберите лектора:", buttons=lectors)
+                elif data in lectors:
+                    state = user_states.get(chat_id)
+                    if state and state["step"] == "choose_lector":
+                        state["data"]["lector"] = data
+                        state["step"] = "wait_date"
+                        send_message(chat_id, "Введите дату семинара (например: 27 август):")
+
+        time.sleep(1)
+
+
+if __name__ == '__main__':
+    main()
